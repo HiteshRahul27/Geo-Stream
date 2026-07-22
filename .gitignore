@@ -9,10 +9,10 @@ dist/
 *.so
 *.dylib
 
-# Test binaries
+# Test binary, built with `go test -c`
 *.test
 
-# Coverage
+# Code coverage profiles and other test artifacts
 *.out
 coverage.*
 *.coverprofile
