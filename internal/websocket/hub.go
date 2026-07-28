@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
-	"sync"
 
 	"github.com/gorilla/websocket"
 )
@@ -17,8 +16,12 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
-type VehicleUpdate struct {
-	Type      string  `json:"type"`
+type Message struct {
+	Type string `json:"type"`
+	Data any    `json:"data"`
+}
+
+type VehicleUpdatePayload struct {
 	VehicleID string  `json:"vehicleId"`
 	Lat       float64 `json:"lat"`
 	Lng       float64 `json:"lng"`
@@ -35,7 +38,6 @@ type Hub struct {
 	broadcast  chan []byte
 	register   chan *Client
 	unregister chan *Client
-	mu         sync.RWMutex
 }
 
 func NewHub() *Hub {
@@ -51,45 +53,39 @@ func (h *Hub) Run() {
 	for {
 		select {
 		case client := <-h.register:
-			h.mu.Lock()
 			h.clients[client] = true
-			h.mu.Unlock()
 			log.Println("[WebSocket] Client connected")
 
 		case client := <-h.unregister:
-			h.mu.Lock()
 			if _, ok := h.clients[client]; ok {
 				delete(h.clients, client)
 				close(client.send)
 				log.Println("[WebSocket] Client disconnected")
 			}
-			h.mu.Unlock()
 
 		case message := <-h.broadcast:
-			h.mu.RLock()
 			for client := range h.clients {
 				select {
 				case client.send <- message:
 				default:
+					delete(h.clients, client)
 					close(client.send)
+					log.Println("[WebSocket] Dropped slow client")
 				}
 			}
-			h.mu.RUnlock()
 		}
 	}
 }
 
-func (h *Hub) BroadcastVehicleUpdate(vehicleID string, lat, lng float64) {
-	update := VehicleUpdate{
-		Type:      "vehicle_update",
-		VehicleID: vehicleID,
-		Lat:       lat,
-		Lng:       lng,
+func (h *Hub) Broadcast(msgType string, payload any) {
+	msg := Message{
+		Type: msgType,
+		Data: payload,
 	}
 
-	data, err := json.Marshal(update)
+	data, err := json.Marshal(msg)
 	if err != nil {
-		log.Printf("Error marshaling vehicle update: %v", err)
+		log.Printf("[WebSocket] Error marshaling payload: %v", err)
 		return
 	}
 
@@ -99,17 +95,25 @@ func (h *Hub) BroadcastVehicleUpdate(vehicleID string, lat, lng float64) {
 	}
 }
 
+func (h *Hub) BroadcastVehicleUpdate(vehicleID string, lat, lng float64) {
+	h.Broadcast("vehicle_update", VehicleUpdatePayload{
+		VehicleID: vehicleID,
+		Lat:       lat,
+		Lng:       lng,
+	})
+}
+
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("Failed to upgrade WS connection: %v", err)
+		log.Printf("[WebSocket] Upgrade error: %v", err)
 		return
 	}
 
 	client := &Client{
 		hub:  h,
 		conn: conn,
-		send: make(chan []byte, 256),
+		send: make(chan []byte, 1024),
 	}
 
 	h.register <- client
@@ -125,8 +129,7 @@ func (c *Client) readPump() {
 	}()
 
 	for {
-		_, _, err := c.conn.ReadMessage()
-		if err != nil {
+		if _, _, err := c.conn.ReadMessage(); err != nil {
 			break
 		}
 	}
@@ -138,8 +141,7 @@ func (c *Client) writePump() {
 	}()
 
 	for message := range c.send {
-		err := c.conn.WriteMessage(websocket.TextMessage, message)
-		if err != nil {
+		if err := c.conn.WriteMessage(websocket.TextMessage, message); err != nil {
 			break
 		}
 	}
