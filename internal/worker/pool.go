@@ -2,14 +2,17 @@ package worker
 
 import (
 	"context"
-	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"Geostream/internal/simulation"
+	"Geostream/internal/spatial"
 )
 
 type Pool struct {
-	Workers int
+	Workers        int
+	Index          spatial.SpatialIndex
+	ProcessedCount atomic.Uint64
 }
 
 func (p *Pool) Start(ctx context.Context, updates <-chan simulation.VehicleUpdate) {
@@ -17,9 +20,8 @@ func (p *Pool) Start(ctx context.Context, updates <-chan simulation.VehicleUpdat
 
 	for i := 1; i <= p.Workers; i++ {
 		wg.Add(1)
-		workerID := i
 
-		go func(id int) {
+		go func() {
 			defer wg.Done()
 
 			for {
@@ -32,10 +34,11 @@ func (p *Pool) Start(ctx context.Context, updates <-chan simulation.VehicleUpdat
 						return
 					}
 
-					fmt.Printf("worker-%d processed %s\n", id, update.VehicleID)
+					p.Index.Update(update)
+					p.ProcessedCount.Add(1)
 				}
 			}
-		}(workerID)
+		}()
 	}
 
 	wg.Wait()
