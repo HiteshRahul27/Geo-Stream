@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"math/rand"
+	"net/http"
 	"os"
 	"os/signal"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 	"Geostream/internal/dispatch"
 	"Geostream/internal/simulation"
 	"Geostream/internal/spatial"
+	ws "Geostream/internal/websocket"
 	"Geostream/internal/worker"
 )
 
@@ -23,6 +26,7 @@ type ServerConfig struct {
 	WorkerCount  int
 	TickInterval time.Duration
 	H3Resolution int
+	HTTPPort     string
 }
 
 func main() {
@@ -34,14 +38,36 @@ func main() {
 		WorkerCount:  8,
 		TickInterval: 500 * time.Millisecond,
 		H3Resolution: 8,
+		HTTPPort:     ":8080",
 	}
 
 	index := spatial.NewH3Index(cfg.H3Resolution)
+
+	hub := ws.NewHub()
+	go hub.Run()
 
 	simulator := simulation.NewSimulator(cfg.VehicleCount)
 	runner := simulation.NewRunner(simulator, cfg.TickInterval)
 
 	updates := runner.Start(ctx)
+
+	broadcastUpdates := make(chan simulation.VehicleUpdate, 1000)
+
+	go func() {
+		defer close(broadcastUpdates)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case u, ok := <-updates:
+				if !ok {
+					return
+				}
+				hub.BroadcastVehicleUpdate(u.VehicleID, u.Lat, u.Lng)
+				broadcastUpdates <- u
+			}
+		}
+	}()
 
 	pool := &worker.Pool{
 		Workers: cfg.WorkerCount,
@@ -50,7 +76,18 @@ func main() {
 
 	dispatcher := dispatch.New(index)
 
-	go pool.Start(ctx, updates)
+	go pool.Start(ctx, broadcastUpdates)
+
+	http.HandleFunc("/ws", hub.ServeWS)
+
+	srv := &http.Server{Addr: cfg.HTTPPort}
+
+	go func() {
+		log.Printf("WebSocket server running on ws://localhost%s/ws\n", cfg.HTTPPort)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("HTTP server failure: %v", err)
+		}
+	}()
 
 	var (
 		totalRequests       atomic.Uint64
@@ -74,9 +111,7 @@ func main() {
 			select {
 			case <-ctx.Done():
 				return
-
 			case <-ticker.C:
-
 				reqLat := bounds.MinLat + rand.Float64()*(bounds.MaxLat-bounds.MinLat)
 				reqLng := bounds.MinLng + rand.Float64()*(bounds.MaxLng-bounds.MinLng)
 
@@ -129,13 +164,9 @@ func main() {
 			select {
 			case <-ctx.Done():
 				return
-
 			case <-ticker.C:
-
 				currentProcessed := pool.ProcessedCount.Load()
-
 				updatesPerSec := (currentProcessed - lastProcessed) / 10
-
 				lastProcessed = currentProcessed
 
 				reqs := totalRequests.Load()
@@ -176,5 +207,13 @@ func main() {
 
 	fmt.Println("GeoStream server running with live operational metrics...")
 	<-ctx.Done()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("HTTP shutdown error: %v", err)
+	}
+
 	fmt.Println("\nSimulation stopped cleanly.")
 }
